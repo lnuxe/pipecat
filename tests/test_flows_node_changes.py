@@ -317,7 +317,7 @@ class TestNodeChanges(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FlowInitializationError):
             await self.initialize(make_node("a"))
 
-        self.assertTrue(self.flow_manager._initialized)
+        self.assertTrue(self.flow_manager.initialized)
         self.assertEqual(self.flow_manager.current_node, "a")
         self.assertEqual(self.log, ["context a", "entered a", "run"])
         await self.set_node(make_node("b"))
@@ -331,7 +331,7 @@ class TestNodeChanges(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FlowInitializationError):
             await self.initialize(make_node("a", pre_actions=[{"type": "fail", "handler": fail}]))
 
-        self.assertFalse(self.flow_manager._initialized)
+        self.assertFalse(self.flow_manager.initialized)
         self.assertEqual(self.entered, [])
 
     async def test_code_entering_a_node_can_enter_another_managers(self):

@@ -23,7 +23,7 @@ import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
-from pipecat.flows.exceptions import FlowError, FlowTransitionError
+from pipecat.flows.exceptions import FlowError, FlowInitializationError, FlowTransitionError
 from pipecat.flows.manager import FlowManager, NodeConfig
 from pipecat.flows.types import (
     NO_RESPONSE,
@@ -555,6 +555,36 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         with patch("loguru.logger.warning") as mock_logger:
             await flow_manager.initialize()
             mock_logger.assert_called_once()
+
+    async def test_initialized(self):
+        flow_manager = FlowManager(
+            worker=self.mock_worker,
+            llm=self.mock_llm,
+            context_aggregator=self.mock_context_aggregator,
+        )
+        seen = []
+
+        @flow_manager.event_handler("on_node_entered")
+        async def on_node_entered(flow_manager, entered):
+            seen.append(flow_manager.initialized)
+
+        self.assertFalse(flow_manager.initialized)
+        async with asyncio.timeout(1):
+            await flow_manager.initialize(self.sample_node)
+        self.assertTrue(flow_manager.initialized)
+        self.assertEqual(seen, [True])
+
+    async def test_not_initialized_when_the_initial_node_fails(self):
+        flow_manager = FlowManager(
+            worker=self.mock_worker,
+            llm=self.mock_llm,
+            context_aggregator=self.mock_context_aggregator,
+        )
+        self.mock_worker.queue_frames.side_effect = Exception("Queue error")
+        with self.assertRaises(FlowInitializationError):
+            async with asyncio.timeout(1):
+                await flow_manager.initialize(self.sample_node)
+        self.assertFalse(flow_manager.initialized)
 
     async def test_register_action(self):
         """Test registering custom actions."""
