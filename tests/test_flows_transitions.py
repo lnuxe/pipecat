@@ -123,6 +123,32 @@ class TestTransitions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.pipeline.entered, ["start", "next"])
         self.assertEqual(self.llm.runs[runs:], [NEXT])
 
+    async def test_dropped_when_the_flow_leaves_its_node_first(self):
+        entering, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(action, flow_manager):
+            entering.set()
+            await release.wait()
+
+        await self.start()
+        elsewhere = asyncio.create_task(
+            self.flow_manager.set_node_from_config(
+                make_node("elsewhere", pre_actions=[{"type": "hold", "handler": hold}])
+            )
+        )
+        await asyncio.wait_for(entering.wait(), timeout=2.0)
+        await self.pipeline.user_says("go", ["finish"])
+        await self.pipeline.until(lambda: self.pipeline.result_of("finish") is not None)
+        await self.pipeline.settle()
+
+        release.set()
+        await asyncio.wait_for(elsewhere, timeout=2.0)
+        await self.pipeline.until(lambda: self.llm.runs[-1:] == [[]])
+        await self.pipeline.settle()
+
+        self.assertEqual(self.pipeline.entered, ["start", "elsewhere"])
+        self.assertEqual(self.llm.runs, [START, START, []])
+
     async def test_entry_in_progress_ends_with_the_pipeline(self):
         entering = asyncio.Event()
         cancelled = asyncio.Event()
