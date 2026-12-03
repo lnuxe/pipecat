@@ -18,13 +18,18 @@ from pipecat.flows.graph import (
     FlowConfigNode,
     GoToFlowNode,
     Node,
+    NodeCatalog,
     NodeDeclarationError,
+    NodeDisplay,
     NodeRegistry,
     NodeSettings,
     StartNode,
     TaskNode,
     Transition,
     function,
+    outcome,
+    setting,
+    transition,
 )
 from tests.flows_graph_helpers import (
     TOY,
@@ -302,3 +307,148 @@ def test_graph_rules_see_a_function_a_node_cant_hand_its_settings():
     assert node is not None and node.problems == (
         "function 'settled' reads Ask.Settings, which FlowConfigNode.Settings doesn't subclass",
     )
+
+
+class Pick(Node):
+    """Picks a size."""
+
+    type = "pick"
+    display = NodeDisplay(title="Pick")
+    start_over = transition("start_over", "Start over.")
+    picked = outcome("picked", later=True, save=["size"], save_as="pick")
+
+    class Settings(NodeSettings):
+        """How to pick."""
+
+        size: str = setting("s", title="Size", choices={"s": "Small", "m": "Medium"})
+        count: int = setting(1, title="Count", description="How many.", min=1, max=3)
+        more: list[Transition] = setting([], title="More")
+
+    @function(field="size", cases={"s": "small"}, default="other", save_as="size")
+    async def choose(flow_manager: Any, size: str):
+        """Choose a size.
+
+        Args:
+            size: The size.
+        """
+        return {"size": size}
+
+
+NO_SAVE = {"later": False, "save": []}
+
+
+def parameters(**properties: str) -> dict[str, Any]:
+    described = {name: {"type": "string", "description": text} for name, text in properties.items()}
+    return {"type": "object", "properties": described, "required": list(properties)}
+
+
+def test_a_catalog_says_what_each_node_type_is_and_what_its_nodes_can_name():
+    registry = NodeRegistry(
+        node_types=[Pick],
+        functions=[lookup],
+        actions=[ring_bell],
+        global_functions=[help_me],
+        inputs={"caller": "The caller's name."},
+    )
+    catalog = registry.catalog().model_dump(mode="json", exclude_none=True)
+    *core, pick = catalog.pop("node_types")
+    assert [
+        (t["type"], t["kind"], [e["id"] for e in t["exits"]], t["exit_settings"]) for t in core
+    ] == [
+        ("start", "entry", ["next"], {}),
+        ("node", "node", [], {"functions": "functions"}),
+        ("task", "node", [], {"transitions": "transitions"}),
+        ("end", "node", [], {}),
+        ("return", "boundary", [], {}),
+        ("subflow", "subflow", ["return"], {}),
+        ("go_to_flow", "node", ["unreachable"], {}),
+    ]
+    assert pick.pop("settings")["properties"] == {
+        "size": {
+            "default": "s",
+            "oneOf": [{"const": "s", "title": "Small"}, {"const": "m", "title": "Medium"}],
+            "title": "Size",
+            "type": "string",
+        },
+        "count": {
+            "default": 1,
+            "description": "How many.",
+            "maximum": 3,
+            "minimum": 1,
+            "title": "Count",
+            "type": "integer",
+        },
+        "more": {
+            "default": [],
+            "items": {"$ref": "#/$defs/Transition"},
+            "title": "More",
+            "type": "array",
+        },
+    }
+    choose = {"function": "choose", "required": False, **NO_SAVE}
+    assert pick == {
+        "type": "pick",
+        "kind": "node",
+        "description": "Picks a size.",
+        "display": {"title": "Pick"},
+        "exits": [
+            {"id": "start_over", "function": "start_over", "required": True, **NO_SAVE},
+            {"id": "choose:s", "label": "small", "case": "s", **choose},
+            {"id": "choose:default", "label": "other", **choose},
+            {"id": "picked", "required": False, "later": True, "save": ["size"], "save_as": "pick"},
+        ],
+        "exit_settings": {"more": "transitions"},
+        "functions": [
+            {
+                "name": "start_over",
+                "kind": "transition_only",
+                "description": "Start over.",
+                "parameters": parameters(),
+                "save": [],
+                "exits": [],
+            },
+            {
+                "name": "choose",
+                "kind": "branch",
+                "description": "Choose a size.",
+                "parameters": parameters(size="The size."),
+                "save": [],
+                "save_as": "size",
+                "exits": [],
+            },
+        ],
+    }
+    found = {"id": "lookup", "label": "found", "function": "lookup", "required": False}
+    assert catalog == {
+        "format": "1",
+        "functions": [
+            {
+                "name": "lookup",
+                "kind": "edge",
+                "description": "Look a record up.",
+                "parameters": parameters(query="What to look for."),
+                "save": [],
+                "exits": [{**found, **NO_SAVE}],
+            }
+        ],
+        "global_functions": [
+            {
+                "name": "help_me",
+                "kind": "node",
+                "description": "Say what you can do.",
+                "parameters": parameters(),
+                "save": [],
+                "exits": [],
+            }
+        ],
+        "actions": [{"name": "ring_bell", "description": "Ring the shop's bell."}],
+        "inputs": {"caller": "The caller's name."},
+    }
+
+
+def test_a_catalog_comes_back_from_its_json():
+    catalog = TOY.catalog()
+    for node_type in catalog.node_types:
+        assert node_type.settings == TOY.node_types[node_type.type].Settings.model_json_schema()
+    for text in (catalog.model_dump_json(), catalog.model_dump_json(exclude_none=True)):
+        assert NodeCatalog.model_validate_json(text) == catalog
