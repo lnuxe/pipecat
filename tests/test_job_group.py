@@ -11,6 +11,7 @@ import unittest
 from pipecat.bus import (
     AsyncQueueBus,
     BusJobCancelMessage,
+    BusJobInputMessage,
     BusJobRequestMessage,
     BusJobResponseMessage,
 )
@@ -111,6 +112,25 @@ class SlowWorkerTask(BaseWorker):
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             self.was_cancelled = True
+
+
+class InputWorkerTask(BaseWorker):
+    """Worker that keeps the input it is sent, and responds when told it is done."""
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.inputs = []
+        self.events = []
+
+        @self.event_handler("on_job_input")
+        async def on_job_input(worker, message):
+            self.events.append(message.data)
+
+    async def on_job_input(self, message):
+        await super().on_job_input(message)
+        self.inputs.append(message.data)
+        if message.data.get("done"):
+            await self.send_job_response(message.job_id, {"inputs": len(self.inputs)})
 
 
 async def create_test_env():
@@ -885,6 +905,63 @@ class TestJobErrorKind(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gave_up.status, JobStatus.CANCELLED)
         self.assertEqual(streaming.status, JobStatus.COMPLETED)
         self.assertIsNone(cancelled.status)
+
+
+class TestJobInput(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.bus, self.tm, self.registry = await create_test_env()
+        self.parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, self.parent)
+
+    async def asyncTearDown(self):
+        await self.bus.stop()
+
+    async def add(self, name):
+        worker = InputWorkerTask(name)
+        await setup_task(self.bus, self.registry, worker)
+        return worker
+
+    async def test_a_job_gets_input_only_while_it_is_active(self):
+        sent = capture_bus(self.bus)
+        worker = await self.add("worker")
+        received = []
+
+        @worker.event_handler("on_bus_message")
+        async def on_bus_message(worker, message):
+            if isinstance(message, BusJobInputMessage):
+                received.append(message)
+
+        async with asyncio.timeout(2):
+            async with self.parent.job("worker") as t:
+                await t.send_input({"n": 1})
+                await t.send_input({"done": True})
+            await self.parent.send_job_input(t.job_id, "worker", {"late": True})
+            await self.parent.send_job_input("nope", "worker", {"stray": True})
+            while len(received) < 4:
+                await asyncio.sleep(0.01)
+
+        self.assertEqual(worker.inputs, [{"n": 1}, {"done": True}])
+        self.assertEqual(worker.events, worker.inputs)
+        self.assertEqual(t.response, {"inputs": 2})
+        inputs = [m for m in sent if isinstance(m, BusJobInputMessage)]
+        self.assertEqual(
+            (inputs[0].source, inputs[0].target, inputs[0].job_id), ("parent", "worker", t.job_id)
+        )
+
+    async def test_a_group_sends_to_every_worker_or_one(self):
+        first = await self.add("first")
+        second = await self.add("second")
+        async with asyncio.timeout(2):
+            async with self.parent.job_group("first", "second") as tg:
+                await tg.send_input({"to": "both"})
+                with self.assertRaises(ValueError):
+                    await tg.send_input({"done": True}, worker_name="third")
+                await tg.send_input({"done": True}, worker_name="first")
+                await tg.send_input({"done": True}, worker_name="second")
+
+        self.assertEqual(first.inputs, [{"to": "both"}, {"done": True}])
+        self.assertEqual(second.inputs, first.inputs)
+        self.assertEqual(tg.responses, {"first": {"inputs": 2}, "second": {"inputs": 2}})
 
 
 if __name__ == "__main__":

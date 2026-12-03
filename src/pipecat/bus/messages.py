@@ -407,6 +407,22 @@ class BusJobUpdateRequestMessage(BusDataMessage):
 
 
 @dataclass
+class BusJobInputMessage(BusDataMessage):
+    """Input from the requester to a worker running a job.
+
+    A data message, so it reaches the worker after the job's request. The
+    worker receives it in ``on_job_input`` while the job is active.
+
+    Parameters:
+        job_id: The job identifier.
+        data: Optional input data.
+    """
+
+    job_id: str
+    data: dict | None = None
+
+
+@dataclass
 class BusJobCancelMessage(BusSystemMessage):
     """Cancel a running job.
 

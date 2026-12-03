@@ -29,6 +29,7 @@ from pipecat.bus import (
     BusEndMessage,
     BusEndWorkerMessage,
     BusJobCancelMessage,
+    BusJobInputMessage,
     BusJobRequestMessage,
     BusJobResponseMessage,
     BusJobResponseUrgentMessage,
@@ -140,6 +141,8 @@ class BaseWorker(BaseObject, BusSubscriber):
       update.
     - ``on_job_update_requested(message)``: Called when the requester asks
       for a progress update.
+    - ``on_job_input(message)``: Called when the requester sends input to a
+      job this worker is running.
     - ``on_job_completed(result)``: Called when all workers in a job group
       have responded.
     - ``on_job_error(message)``: Called when a worker errors and the group
@@ -165,6 +168,7 @@ class BaseWorker(BaseObject, BusSubscriber):
     - on_job_response: A worker sent a response.
     - on_job_update: A worker sent a progress update.
     - on_job_update_requested: Requester asked for a progress update.
+    - on_job_input: Requester sent input to a job this worker is running.
     - on_job_completed: All workers in a job group responded.
     - on_job_error: A worker errored and the group was cancelled.
     - on_job_stream_start: A worker started streaming.
@@ -252,6 +256,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self._register_event_handler("on_job_response")
         self._register_event_handler("on_job_update")
         self._register_event_handler("on_job_update_requested")
+        self._register_event_handler("on_job_input")
         self._register_event_handler("on_job_completed")
         self._register_event_handler("on_job_error")
         self._register_event_handler("on_job_stream_start")
@@ -559,6 +564,8 @@ class BaseWorker(BaseObject, BusSubscriber):
             await self._handle_job_update(message)
         elif isinstance(message, BusJobUpdateRequestMessage):
             await self._handle_job_update_request(message)
+        elif isinstance(message, BusJobInputMessage):
+            await self._handle_job_input(message)
         elif isinstance(message, BusJobCancelMessage):
             await self._handle_job_cancel(message)
         elif isinstance(message, BusJobStreamStartMessage):
@@ -595,6 +602,14 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Called when the requester asks for a progress update.
 
         Override to send back a progress update via ``send_job_update()``.
+        """
+        pass
+
+    async def on_job_input(self, message: BusJobInputMessage) -> None:
+        """Called when the requester sends input to a job this worker is running.
+
+        Only called while the job is active: from its request until this
+        worker responds or ends its stream.
         """
         pass
 
@@ -1051,6 +1066,20 @@ class BaseWorker(BaseObject, BusSubscriber):
             BusJobUpdateRequestMessage(source=self.name, target=worker_name, job_id=job_id)
         )
 
+    async def send_job_input(self, job_id: str, worker_name: str, data: dict | None = None) -> None:
+        """Send input to a worker running a job this worker requested.
+
+        The worker receives it in :meth:`on_job_input` while the job is active.
+
+        Args:
+            job_id: The job identifier.
+            worker_name: The name of the worker running the job.
+            data: Optional input data.
+        """
+        await self.send_bus_message(
+            BusJobInputMessage(source=self.name, target=worker_name, job_id=job_id, data=data)
+        )
+
     async def create_job_group_and_request_job(
         self,
         worker_names: list[str],
@@ -1487,6 +1516,12 @@ class BaseWorker(BaseObject, BusSubscriber):
         if message.job_id in self._active_jobs:
             await self.on_job_update_requested(message)
             await self._call_event_handler("on_job_update_requested", message)
+
+    async def _handle_job_input(self, message: BusJobInputMessage) -> None:
+        """Handle input from the requester to an active job."""
+        if message.job_id in self._active_jobs:
+            await self.on_job_input(message)
+            await self._call_event_handler("on_job_input", message)
 
     async def _handle_job_cancel(self, message: BusJobCancelMessage) -> None:
         """Handle a job cancellation.
