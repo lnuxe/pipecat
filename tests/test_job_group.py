@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import pickle
 import unittest
 
 from pipecat.bus import (
@@ -15,6 +16,7 @@ from pipecat.bus import (
 )
 from pipecat.pipeline.job_context import (
     JobError,
+    JobErrorKind,
     JobEvent,
     JobGroup,
     JobGroupError,
@@ -778,6 +780,111 @@ class TestJobContext(unittest.IsolatedAsyncioTestCase):
         response_msgs = [m for m in sent if isinstance(m, BusJobResponseMessage)]
         self.assertEqual(len(response_msgs), 1)
         self.assertEqual(response_msgs[0].status, JobStatus.CANCELLED)
+
+
+class TestJobErrorKind(unittest.IsolatedAsyncioTestCase):
+    """Why a job failed, and what its worker answered."""
+
+    async def asyncSetUp(self):
+        self.bus, self.tm, self.registry = await create_test_env()
+        self.parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, self.parent)
+
+    async def asyncTearDown(self):
+        await self.bus.stop()
+
+    async def add(self, worker):
+        await setup_task(self.bus, self.registry, worker)
+        return worker
+
+    async def test_errors_keep_their_arguments_and_kind(self):
+        for cls in (JobError, JobGroupError):
+            error = pickle.loads(pickle.dumps(cls("a", "b", kind=JobErrorKind.TIMEOUT)))
+            self.assertEqual((error.args, error.kind), (("a", "b"), JobErrorKind.TIMEOUT))
+            self.assertIsNone(cls("a").kind)
+        self.assertFalse(issubclass(JobError, JobGroupError))
+
+    async def test_kinds(self):
+        await self.add(StubTask("slow"))
+        await self.add(JobWorkerTask("failing", response={"error": "boom"}, status=JobStatus.ERROR))
+        async with asyncio.timeout(2):
+            with self.assertRaises(JobError) as timed_out:
+                async with self.parent.job("slow", params=JobParams(timeout=0.05)):
+                    pass
+            with self.assertRaises(JobGroupError) as not_ready:
+                async with self.parent.job("ghost", params=JobParams(timeout=0.05)):
+                    pass
+            with self.assertRaises(JobError) as errored:
+                async with self.parent.job("failing"):
+                    pass
+            with self.assertRaises(JobGroupError) as stopped:
+                async with self.parent.job_group("slow"):
+                    await self.parent.stop()
+
+        self.assertEqual(timed_out.exception.kind, JobErrorKind.TIMEOUT)
+        self.assertEqual(not_ready.exception.kind, JobErrorKind.NOT_READY)
+        self.assertEqual(errored.exception.kind, JobErrorKind.WORKER_ERROR)
+        self.assertEqual(str(errored.exception), "worker 'failing' errored")
+        self.assertEqual(stopped.exception.kind, JobErrorKind.STOPPED)
+
+    async def test_cancel_from_a_context(self):
+        sent = capture_bus(self.bus)
+        await self.add(StubTask("w1"))
+        await self.add(StubTask("w2"))
+        async with asyncio.timeout(2):
+            with self.assertRaises(JobError) as job:
+                async with self.parent.job("w1") as t:
+                    await t.cancel()
+            with self.assertRaises(JobGroupError) as group:
+                async with self.parent.job_group("w1", "w2") as tg:
+                    await tg.cancel("no longer needed")
+
+        self.assertEqual((job.exception.kind, str(job.exception)), ("cancelled", "cancelled"))
+        self.assertEqual(group.exception.kind, JobErrorKind.CANCELLED)
+        self.assertEqual(str(group.exception), "no longer needed")
+        cancels = [m.reason for m in sent if isinstance(m, BusJobCancelMessage)]
+        self.assertEqual(cancels, ["cancelled", "no longer needed", "no longer needed"])
+
+    async def test_an_override_passes_the_kind_on_and_one_that_declines_leaves_none(self):
+        class Declining(BaseWorker):
+            async def cancel_job_group(self, job_id, *, reason=None):
+                if reason != "timeout":
+                    await super().cancel_job_group(job_id, reason=reason)
+
+        parent = await self.add(Declining("declining"))
+        await self.add(StubTask("slow"))
+        async with asyncio.timeout(2):
+            with self.assertRaises(JobGroupError) as error:
+                async with parent.job_group("slow", params=JobGroupParams(timeout=0.01)) as tg:
+                    await asyncio.sleep(0.05)
+                    self.assertIn(tg.job_id, parent.job_groups)
+                    await parent.cancel_job_group(tg.job_id, reason="manual")
+            with self.assertRaises(JobGroupError) as stopped:
+                async with parent.job_group("slow"):
+                    await parent.stop()
+
+        self.assertEqual(error.exception.kind, JobErrorKind.CANCELLED)
+        self.assertEqual(stopped.exception.kind, JobErrorKind.STOPPED)
+
+    async def test_status(self):
+        await self.add(JobWorkerTask("ok", response={"a": 1}))
+        await self.add(JobWorkerTask("gave_up", status=JobStatus.CANCELLED))
+        await self.add(StreamingWorkerTask("streaming", chunks=[{"t": "x"}]))
+        await self.add(StubTask("silent"))
+        async with asyncio.timeout(2):
+            async with self.parent.job("ok") as ok:
+                pass
+            async with self.parent.job("gave_up") as gave_up:
+                pass
+            async with self.parent.job("streaming") as streaming:
+                pass
+            async with self.parent.job("silent") as cancelled:
+                await self.parent.cancel_job_group(cancelled.job_id)
+
+        self.assertEqual(ok.status, JobStatus.COMPLETED)
+        self.assertEqual(gave_up.status, JobStatus.CANCELLED)
+        self.assertEqual(streaming.status, JobStatus.COMPLETED)
+        self.assertIsNone(cancelled.status)
 
 
 if __name__ == "__main__":
