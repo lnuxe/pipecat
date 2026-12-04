@@ -384,6 +384,26 @@ class TestExitsOnAPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.pipeline.entered, ["start", "next"])
         self.assertEqual(self.llm.runs, [START, START, NEXT])
 
+    async def test_settling_while_a_call_runs_and_an_exit_waits_for_it(self):
+        release, seen, taken = asyncio.Event(), [], []
+
+        async def lookup(args, flow_manager):
+            seen.append(flow_manager.settling)
+            await release.wait()
+            return {"found": True}, None
+
+        await self.start(self.finish(taken), make_function("lookup", lookup))
+        await self.pipeline.until(lambda: len(self.llm.runs) == 1)
+        self.assertFalse(self.flow_manager.settling)
+        await self.pipeline.user_says("go", ["finish", "lookup"])
+        await self.pipeline.until(lambda: taken == [True] and seen == [True])
+        self.assertTrue(self.flow_manager.settling)
+
+        release.set()
+        await self.pipeline.until(lambda: self.llm.runs[-1:] == [NEXT])
+        await self.pipeline.settle()
+        self.assertFalse(self.flow_manager.settling)
+
     async def test_exit_waiting_for_a_call_that_is_cancelled_is_made(self):
         async def lookup(args, flow_manager):
             await asyncio.Event().wait()
